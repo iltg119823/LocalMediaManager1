@@ -37,8 +37,7 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - "${LMM_DATA_DIR:-./data}:/data"
-      - "../../Movies:/media-roots/Movies:ro"
-      - "../../TVShows:/media-roots/TVShows:ro"
+      - "../..:/media-roots/nvme11:ro"
       - "lmm-run:/run/localmediamanager"
       - "lmm-cache:/cache"
       - "lmm-models:/models"
