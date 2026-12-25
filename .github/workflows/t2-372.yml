@@ -1,0 +1,123 @@
+name: LMM T2 ARM64 3.7.2
+on:
+  push:
+    branches: [t2-arm64-372]
+    paths: ['.github/workflows/t2-372.yml', 't2/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: xiaoxuan19911030-commits/LocalMediaManager
+          ref: f2239c82fdc911a0da50793cc094921bb06dc68f
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.3.0
+      - name: Build React
+        run: |
+          test "$(uname -m)" = aarch64
+          grep -q '^3\.7\.2' VERSION
+          pnpm install --frozen-lockfile
+          pnpm build:web
+      - name: Build native images
+        run: |
+          set -eu
+          sed -i '/intel-media-va-driver/d; /i965-va-driver/d; /mesa-va-drivers/d; /vainfo/d; /libva2/d; /libva-drm2/d; /libfreetype6/a\        libgomp1 \\
+          ' docker/runtime.Dockerfile
+          sed -i 's/linux-x64/linux-arm64/g; s/debian-bookworm-ffmpeg-vaapi-20261223/t2-arm64-cpu/g' docker/Dockerfile docker/runtime.Dockerfile
+          sed -i 's/-c Release /-c Release -r linux-arm64 --self-contained false /' remote-edge/Dockerfile
+          sed -i 's/nginx:1.27-alpine.*/nginx:stable-alpine/' docker/web.Dockerfile
+          sed -i '/image.base.name=/c\      org.opencontainers.image.base.name="docker.io/library/nginx:stable-alpine"' docker/web.Dockerfile
+          docker build -f docker/runtime.Dockerfile -t lmm-server-runtime:ffmpeg-current .
+          for part in server web remote-edge; do
+            case "$part" in
+              server) file=docker/Dockerfile ;;
+              web) file=docker/web.Dockerfile ;;
+              remote-edge) file=remote-edge/Dockerfile ;;
+            esac
+            img="ghcr.io/iltg119823/localmediamanager-$part:3.7.2-arm64"
+            docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --build-arg RELEASE_VERSION=3.7.2 --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" -f "$file" -t "$img" .
+            test "$(docker image inspect --format '{{.Architecture}}' "$img")" = arm64
+          done
+      - name: Load previous server for upgrade check
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull ghcr.io/iltg119823/localmediamanager-server:3.6.9-arm64
+          docker logout ghcr.io
+      - name: Check libraries, transcode and start all services
+        run: |
+          set -eu
+          docker run --rm --entrypoint sh ghcr.io/iltg119823/localmediamanager-server:3.7.2-arm64 -ec '
+            for lib in libSkiaSharp.so libonnxruntime.so libe_sqlite3.so; do
+              f=$(find /app -name "$lib" | head -1)
+              test -n "$f"
+              ldd "$f" | tee /tmp/libs
+              ! grep -q "not found" /tmp/libs || exit 1
+            done
+            ffmpeg -v error -f lavfi -i color=size=320x180:rate=10 -t 1 -c:v libx264 /tmp/check.mp4
+            ffprobe -v error -show_streams /tmp/check.mp4'
+          mkdir output
+          sed -E 's|ghcr.io/[^/]+/(localmediamanager-[a-z-]+):.*|ghcr.io/iltg119823/\1:3.7.2-arm64|; s/8088/5089/g; s|\$\{LMM_MEDIA_DIR:-\./media\}:/media-roots/media|../..:/media-roots/nvme11:ro|; /^ *#/d' deploy/docker/docker-compose.yml > output/online.yml
+          sed '/^    image:/a\    pull_policy: never' output/online.yml > output/offline.yml
+          mkdir -p test/docker/lmm test/Movies test/TVShows
+          cp output/offline.yml test/docker/lmm/compose.yml
+          export COMPOSE_FILE=test/docker/lmm/compose.yml
+          trap 'docker compose ps -a; docker compose down -v' EXIT
+          db=test/docker/lmm/data/data/LocalMediaManager.db
+          check_schema() {
+            sudo python3 - "$db" "$1" <<'PY'
+          import sys,sqlite3
+          db=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True)
+          n=db.execute("SELECT count(*) FROM SchemaMigrations").fetchone()[0]
+          print("Migration count",n)
+          assert n==int(sys.argv[2])
+          assert db.execute("pragma quick_check").fetchone()[0]=="ok"
+          PY
+          }
+          sed -i '/image: .*localmediamanager-server:/s/3.7.2-arm64/3.6.9-arm64/' "$COMPOSE_FILE"
+          docker compose up -d --wait --wait-timeout 240 localmediamanager-server
+          check_schema 49
+          docker compose down
+          cp output/offline.yml "$COMPOSE_FILE"
+          docker compose up -d --wait --wait-timeout 240
+          check_schema 51
+          docker compose exec -T localmediamanager-server sh -ec 'test -d /media-roots/nvme11/Movies && test -d /media-roots/nvme11/TVShows && ! touch /media-roots/nvme11/write-test'
+          curl -fsS http://localhost:5089/ -o /tmp/page
+          grep -qi '<html' /tmp/page
+          docker compose exec -T localmediamanager-server test -s /data/data/LocalMediaManager.db
+          docker save -o output/lmm-3.7.2-arm64.tar $(docker compose config --images)
+          cd output
+          sha256sum *.tar *.yml | tee SHA256SUMS
+          cd ..
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lmm-t2-372
+          path: output/
+          retention-days: 30
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: lmm-t2-372
+      - run: |
+          sha256sum -c SHA256SUMS
+          docker load -i lmm-3.7.2-arm64.tar
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for part in server web remote-edge; do
+            docker push "ghcr.io/iltg119823/localmediamanager-$part:3.7.2-arm64"
+          done
